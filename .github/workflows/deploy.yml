@@ -1,7 +1,14 @@
 # AWS checks this name before lending the deploy role. Renaming it locks the workflow out.
 name: deploy
 
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      code:
+        description: Test code to put on the Lambda
+        type: choice
+        options: [placeholder, probe]
+        default: placeholder
 
 permissions:
   id-token: write
@@ -68,3 +75,37 @@ jobs:
           check refused "write digests/" aws s3api put-object --bucket "$BUCKET" --key digests/access-check.txt --body check.txt
           check refused "read Terraform's state" aws s3api get-object --bucket "$state_bucket" --key state/terraform.tfstate /dev/null
           exit "$failed"
+
+  deploy:
+    needs: permissions-check
+    runs-on: ubuntu-latest
+    environment: prod
+    permissions:
+      id-token: write
+      contents: read # Lets this job download the repo's files.
+    steps:
+      - name: Get the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Borrow the deploy role
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          aws-region: ${{ vars.AWS_REGION }}
+          role-to-assume: ${{ vars.DEPLOY_ROLE_ARN }}
+
+      - name: Send the code to the Lambda
+        shell: bash
+        env:
+          CODE: ${{ inputs.code }}
+          FUNCTION: ${{ vars.CATALOG_FUNCTION_NAME }}
+        run: |
+          # The Lambda is set to run handler() from a file named catalog.py.
+          cp ".github/aws-access-check/$CODE.py" "$RUNNER_TEMP/catalog.py"
+          cd "$RUNNER_TEMP"
+          zip -q catalog.zip catalog.py
+          # --query keeps the Lambda's settings out of this public log.
+          aws lambda update-function-code --function-name "$FUNCTION" --zip-file fileb://catalog.zip \
+            --query '{updated: LastModified, bytes: CodeSize}'
+          echo "Sent: $CODE"

@@ -1,0 +1,13 @@
+# AWS checks this name before lending the pipeline role. Renaming it locks the workflow out.
+name: pipeline
+
+on: workflow_dispatch
+
+permissions:
+  id-token: write
+
+jobs:
+  access-check:
+    uses: ./.github/workflows/access-check.yml
+    with:
+      own_role: pipeline

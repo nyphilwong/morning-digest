@@ -1,0 +1,66 @@
+# Checks which roles AWS lets a workflow borrow. Called by pipeline.yml and deploy.yml.
+name: access-check
+
+on:
+  workflow_call:
+    inputs:
+      own_role:
+        description: The only role the calling workflow should get (pipeline or deploy)
+        type: string
+        required: true
+
+permissions:
+  id-token: write # Lets a job ask GitHub for its ID card (OIDC token). Nothing else is allowed.
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION }}
+  PIPELINE_ROLE_ARN: ${{ vars.PIPELINE_ROLE_ARN }}
+  DEPLOY_ROLE_ARN: ${{ vars.DEPLOY_ROLE_ARN }}
+
+jobs:
+  with-environment:
+    runs-on: ubuntu-latest
+    environment: prod
+    env:
+      ALLOWED_ROLE: ${{ github.ref == 'refs/heads/master' && inputs.own_role || 'none' }}
+    steps: &borrow-roles
+      - name: Try to borrow both roles
+        shell: bash
+        run: |
+          token=$(curl -sSf -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r .value)
+          echo "::add-mask::$token"
+
+          echo "The ID card says:"
+          jq -rR 'split(".")[1] | gsub("-"; "+") | gsub("_"; "/") | @base64d | fromjson | {aud, sub, ref, workflow}' <<< "$token"
+
+          failed=0
+          try_role() {
+            local name=$1 arn=$2 expected=refused result answer
+            if [[ "$name" == "$ALLOWED_ROLE" ]]; then expected=allowed; fi
+
+            # --query keeps the temporary credentials out of this public log.
+            if answer=$(aws sts assume-role-with-web-identity \
+              --role-arn "$arn" --role-session-name access-check \
+              --web-identity-token "$token" \
+              --query AssumedRoleUser.Arn --output text 2>&1); then
+              result=allowed
+            elif [[ "$answer" == *"(AccessDenied)"* ]]; then
+              result=refused
+            else
+              result=error
+            fi
+
+            echo "$name role: expected $expected, got $result. AWS answered: $answer"
+            if [[ "$result" != "$expected" ]]; then failed=1; fi
+          }
+
+          try_role pipeline "$PIPELINE_ROLE_ARN"
+          try_role deploy "$DEPLOY_ROLE_ARN"
+          exit "$failed"
+
+  without-environment:
+    runs-on: ubuntu-latest
+    env:
+      ALLOWED_ROLE: none
+    steps: *borrow-roles

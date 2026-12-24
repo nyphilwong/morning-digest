@@ -11,3 +11,66 @@ jobs:
     uses: ./.github/workflows/access-check.yml
     with:
       own_role: pipeline
+
+  # Uses the pipeline role for real. The real stages replace this later.
+  permissions-check:
+    needs: access-check
+    runs-on: ubuntu-latest
+    environment: prod
+    steps:
+      - name: Borrow the pipeline role
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          aws-region: ${{ vars.AWS_REGION }}
+          role-to-assume: ${{ vars.PIPELINE_ROLE_ARN }}
+
+      - name: Try what the role should and should not do
+        shell: bash
+        env:
+          ROLE_ARN: ${{ vars.PIPELINE_ROLE_ARN }}
+          BUCKET: ${{ vars.BUCKET_NAME }}
+          FUNCTION: ${{ vars.CATALOG_FUNCTION_NAME }}
+        run: |
+          failed=0
+          # Command output is discarded, so secrets never reach this public log.
+          check() {
+            local expected=$1 label=$2 message result
+            shift 2
+            if message=$("$@" 2>&1 >/dev/null); then
+              result=allowed
+            elif [[ "$message" == *"(AccessDenied)"* || "$message" == *"(AccessDeniedException)"* ]]; then
+              result=refused
+            else
+              result=error
+            fi
+
+            if [[ "$result" == "$expected" ]]; then
+              echo "ok    $label: $result"
+            else
+              echo "FAIL  $label: expected $expected, got $result. $message"
+              failed=1
+            fi
+          }
+
+          cd "$RUNNER_TEMP"
+          echo "access check" > check.txt
+          zip -q check.zip check.txt
+          state_bucket="cloud-infra-tfstate-$(cut -d: -f5 <<< "$ROLE_ARN")"
+          secrets=/morning-digest/prod
+
+          for folder in raw summary digests; do
+            check allowed "write $folder/" aws s3api put-object --bucket "$BUCKET" --key "$folder/access-check.txt" --body check.txt
+            check allowed "read $folder/" aws s3api get-object --bucket "$BUCKET" --key "$folder/access-check.txt" /dev/null
+            check allowed "list $folder/" aws s3api list-objects-v2 --bucket "$BUCKET" --prefix "$folder/"
+          done
+          check allowed "read the Gemini key" aws ssm get-parameter --name "$secrets/gemini-api-key" --with-decryption
+          check allowed "read the OpenRouter key" aws ssm get-parameter --name "$secrets/openrouter-api-key" --with-decryption
+
+          check refused "delete a file" aws s3api delete-object --bucket "$BUCKET" --key raw/access-check.txt
+          check refused "write outside the three folders" aws s3api put-object --bucket "$BUCKET" --key notes/access-check.txt --body check.txt
+          check refused "list the whole bucket" aws s3api list-objects-v2 --bucket "$BUCKET"
+          check refused "read the catalog password" aws ssm get-parameter --name "$secrets/catalog-password" --with-decryption
+          check refused "read Terraform's state" aws s3api get-object --bucket "$state_bucket" --key state/terraform.tfstate /dev/null
+          # --dry-run: AWS checks the permission, but the code would not change even if this were allowed.
+          check refused "change the Lambda's code" aws lambda update-function-code --function-name "$FUNCTION" --zip-file fileb://check.zip --dry-run
+          exit "$failed"

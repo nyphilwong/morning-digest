@@ -11,3 +11,60 @@ jobs:
     uses: ./.github/workflows/access-check.yml
     with:
       own_role: deploy
+
+  # Uses the deploy role for real. The real deploy replaces this later.
+  permissions-check:
+    needs: access-check
+    runs-on: ubuntu-latest
+    environment: prod
+    steps:
+      - name: Borrow the deploy role
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          aws-region: ${{ vars.AWS_REGION }}
+          role-to-assume: ${{ vars.DEPLOY_ROLE_ARN }}
+
+      - name: Try what the role should and should not do
+        shell: bash
+        env:
+          ROLE_ARN: ${{ vars.DEPLOY_ROLE_ARN }}
+          BUCKET: ${{ vars.BUCKET_NAME }}
+          FUNCTION: ${{ vars.CATALOG_FUNCTION_NAME }}
+        run: |
+          failed=0
+          # Command output is discarded, so secrets never reach this public log.
+          check() {
+            local expected=$1 label=$2 message result
+            shift 2
+            if message=$("$@" 2>&1 >/dev/null); then
+              result=allowed
+            elif [[ "$message" == *"(AccessDenied)"* || "$message" == *"(AccessDeniedException)"* ]]; then
+              result=refused
+            else
+              result=error
+            fi
+
+            if [[ "$result" == "$expected" ]]; then
+              echo "ok    $label: $result"
+            else
+              echo "FAIL  $label: expected $expected, got $result. $message"
+              failed=1
+            fi
+          }
+
+          cd "$RUNNER_TEMP"
+          echo "access check" > check.txt
+          zip -q check.zip check.txt
+          state_bucket="cloud-infra-tfstate-$(cut -d: -f5 <<< "$ROLE_ARN")"
+          secrets=/morning-digest/prod
+
+          # --dry-run: AWS checks the permission without changing the code.
+          check allowed "change the Lambda's code" aws lambda update-function-code --function-name "$FUNCTION" --zip-file fileb://check.zip --dry-run
+
+          check refused "change the Lambda's settings" aws lambda update-function-configuration --function-name "$FUNCTION" --timeout 10
+          check refused "read the catalog password" aws ssm get-parameter --name "$secrets/catalog-password" --with-decryption
+          check refused "read the Gemini key" aws ssm get-parameter --name "$secrets/gemini-api-key" --with-decryption
+          check refused "list digests/" aws s3api list-objects-v2 --bucket "$BUCKET" --prefix digests/
+          check refused "write digests/" aws s3api put-object --bucket "$BUCKET" --key digests/access-check.txt --body check.txt
+          check refused "read Terraform's state" aws s3api get-object --bucket "$state_bucket" --key state/terraform.tfstate /dev/null
+          exit "$failed"

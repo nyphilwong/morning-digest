@@ -1,12 +1,16 @@
 # Runs on the Mac. AWS is faked, so nothing here signs in or reads a real secret.
 import base64
 import os
+import xml.etree.ElementTree as ET
 from datetime import date
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from botocore.stub import Stubber
 
+# Forget any real AWS sign-in from the terminal, so an expired one cannot break the tests.
+for name in ("AWS_SESSION_TOKEN", "AWS_CREDENTIAL_EXPIRATION"):
+    os.environ.pop(name, None)
 os.environ.update(
     AWS_DEFAULT_REGION="us-east-1",
     AWS_ACCESS_KEY_ID="fake",
@@ -44,7 +48,8 @@ def test_reads_the_password_from_parameter_store():
     assert catalog.correct_password() == "right:password"
 
 
-def test_asks_parameter_store_only_once():
+def test_asks_parameter_store_only_once(monkeypatch):
+    monkeypatch.setattr(catalog, "digest_files", lambda: [])
     assert status(basic("pwong:right:password")) == 200
     assert status(basic("pwong:right:password")) == 200
 
@@ -109,6 +114,54 @@ def test_refuses_any_other_path(christmas, path):
     response = get(path)
     assert response["statusCode"] == 404
     assert "Location" not in response["headers"]
+
+
+@pytest.mark.parametrize("files", [["digests/2026-12-25.epub", "digests/2026-12-25.png"], []])
+def test_lists_the_files_in_digests(files):
+    # S3 leaves "Contents" out of its answer when the folder is empty.
+    answer = {"Contents": [{"Key": name} for name in files]} if files else {}
+    with Stubber(catalog.s3) as fake:
+        fake.add_response("list_objects_v2", answer, {"Bucket": "test-bucket", "Prefix": "digests/"})
+        assert list(catalog.digest_files()) == files
+
+
+def listed(monkeypatch, *names):
+    """Opens the list with these files in digests/. Returns each issue's title and links."""
+    monkeypatch.setattr(catalog, "digest_files", lambda: [f"digests/{name}" for name in names])
+    response = get("/")
+    assert response["statusCode"] == 200
+    assert response["headers"]["Content-Type"].startswith("application/atom+xml")
+    atom = "{http://www.w3.org/2005/Atom}"
+    return [
+        (entry.findtext(f"{atom}title"), [link.get("href") for link in entry.iter(f"{atom}link")])
+        for entry in ET.fromstring(response["body"]).iter(f"{atom}entry")
+    ]
+
+
+def test_list_is_newest_first_with_covers(christmas, monkeypatch):
+    names = ["2026-12-24.epub", "2026-12-24.png", "2026-12-25.epub", "2026-12-25.png"]
+    assert listed(monkeypatch, *names) == [
+        ("Morning Digest, Dec 25, 2026", ["/2026-12-25.epub", "/2026-12-25.png"]),
+        ("Morning Digest, Dec 24, 2026", ["/2026-12-24.epub", "/2026-12-24.png"]),
+    ]
+
+
+def test_list_hides_issues_older_than_14_days(christmas, monkeypatch):
+    issues = listed(monkeypatch, "2026-12-11.epub", "2026-12-10.epub")
+    assert [title for title, _ in issues] == ["Morning Digest, Dec 11, 2026"]
+
+
+def test_list_shows_a_book_without_a_cover_but_not_a_cover_without_a_book(christmas, monkeypatch):
+    issues = listed(monkeypatch, "2026-12-25.epub", "2026-12-24.png")
+    assert issues == [("Morning Digest, Dec 25, 2026", ["/2026-12-25.epub"])]
+
+
+def test_list_ignores_other_files(christmas, monkeypatch):
+    assert listed(monkeypatch, "access-check.txt", "2026-13-45.epub", "old/2026-12-25.epub") == []
+
+
+def test_list_can_be_empty(christmas, monkeypatch):
+    assert listed(monkeypatch) == []
 
 
 def test_gives_no_link_without_signing_in(christmas):

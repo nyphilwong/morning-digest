@@ -1,0 +1,17 @@
+[project]
+name = "morning-digest"
+version = "0"
+requires-python = "==3.14.*"
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+pythonpath = ["catalog"]
+testpaths = ["tests"]
+
+[dependency-groups]
+dev = [
+    "boto3>=1.45.8",
+    "pytest>=9.2.0",
+]

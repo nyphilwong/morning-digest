@@ -1,4 +1,4 @@
-# Checks which roles AWS lets a workflow borrow. Called by pipeline.yml and deploy.yml.
+# Checks which roles AWS lets a workflow borrow. Called by pipeline.yml.
 name: access-check
 
 on:
